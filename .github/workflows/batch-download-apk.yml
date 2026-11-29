@@ -7,7 +7,7 @@ name: Batch Download APK
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -51,6 +51,28 @@ jobs:
           name: fuoevolve-batch-download-debug-apk
           path: androidApp/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Rename APK with version
+        run: |
+          mkdir -p dist
+          version="$(git describe --tags --match '[0-9]*' --always)"
+          for apk in androidApp/build/outputs/apk/debug/*.apk; do
+            cp "$apk" "dist/FuoEvolve-Plus-${version}.apk"
+          done
+          ls -lh dist/
+
+      - name: Publish APK to GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FuoEvolve Plus ${{ github.ref_name }}
+          body: |
+            歌单批量下载 + 列表显示与操作区 UI 优化的调试版 APK。
+
+            构建方式：GitHub Actions（`Batch Download APK` 工作流），JDK 17，`:androidApp:assembleDebug`。
+          files: dist/*.apk
+          fail_on_unmatched_files: true
 
       - name: Report version
         run: |
