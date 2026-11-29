@@ -430,7 +430,7 @@ class AndroidDownloadRepository(
         return written
     }
 
-    private fun createTarget(track: MusicTrack, payload: PlaybackPayload, extension: String): DownloadTarget {
+    private suspend fun createTarget(track: MusicTrack, payload: PlaybackPayload, extension: String): DownloadTarget {
         val mimeType = mimeType(extension)
         val title = payload.title.ifBlank { track.title }
         val artists = payload.artists.ifBlank { track.artists }
