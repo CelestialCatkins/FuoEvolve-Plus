@@ -86,6 +86,10 @@ internal fun AdaptiveDetailLayout(
     } else {
         var headerHeightPx by remember { mutableIntStateOf(0) }
         var collapsedPx by remember { mutableStateOf(0f) }
+        // Once the header is fully collapsed it stays hidden until the list is scrolled back to
+        // its very top. Without this latch any small upward drag popped the header back, which
+        // made the list jump around while browsing.
+        var collapsedLatched by remember { mutableStateOf(false) }
         val collapseConnection = remember(collapsibleHeader) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -98,9 +102,15 @@ internal fun AdaptiveDetailLayout(
                             Offset.Zero
                         } else {
                             collapsedPx += amount
+                            if (collapsedPx >= headerHeightPx - COLLAPSE_EPSILON_PX) {
+                                collapsedPx = headerHeightPx.toFloat()
+                                collapsedLatched = true
+                            }
                             Offset(0f, -amount)
                         }
                     } else {
+                        // Latched: upward drags must not reveal the header again.
+                        if (collapsedLatched) return Offset.Zero
                         val amount = minOf(delta, collapsedPx)
                         if (amount <= 0f) {
                             Offset.Zero
@@ -109,6 +119,21 @@ internal fun AdaptiveDetailLayout(
                             Offset(0f, amount)
                         }
                     }
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    // The list hit its top and the user keeps pulling: that is the only moment
+                    // the collapsed header comes back.
+                    if (!collapsibleHeader) return Offset.Zero
+                    if (collapsedLatched && available.y > 0f) {
+                        collapsedLatched = false
+                        collapsedPx = 0f
+                    }
+                    return Offset.Zero
                 }
             }
         }
@@ -134,3 +159,6 @@ internal fun AdaptiveDetailLayout(
         }
     }
 }
+
+/** Tolerance used when deciding that a header has been fully collapsed (sub-pixel rounding). */
+private const val COLLAPSE_EPSILON_PX = 2f
