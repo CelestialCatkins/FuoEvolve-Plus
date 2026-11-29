@@ -101,8 +101,8 @@ fun createDownloadActionPort(
 
     val batchPort = object : BatchDownloadQueuePort {
         override val states = downloadRepository.states
-        override suspend fun enqueue(track: MusicTrack, payload: PlaybackPayload, folder: String?) =
-            downloadRepository.downloadIntoFolder(track, payload, folder)
+        override suspend fun enqueueQueued(track: MusicTrack, folder: String?) =
+            downloadRepository.downloadQueued(track, folder)
 
         override suspend fun downloadFolderExists(folder: String): Boolean =
             downloadRepository.downloadFolderExists(folder)
@@ -110,7 +110,6 @@ fun createDownloadActionPort(
     val batchRunner = BatchDownloadRunner(
         port = batchPort,
         scope = scope,
-        resolvePayload = { track -> resolver.resolve(track) },
         concurrency = { owner.state.value.parallelism },
     )
 

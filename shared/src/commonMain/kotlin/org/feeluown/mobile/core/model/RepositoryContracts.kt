@@ -67,6 +67,13 @@ interface DownloadRepository {
     suspend fun downloadIntoFolder(track: MusicTrack, payload: PlaybackPayload, folder: String?) =
         download(track, payload)
 
+    /**
+     * Enqueue-first entry point used by playlist batch download: the song joins the download queue
+     * immediately and the playback URL is resolved later by the queue worker, so a whole playlist
+     * never triggers a burst of resolve requests (which providers answer with rate limiting).
+     */
+    suspend fun downloadQueued(track: MusicTrack, folder: String? = null) = download(track)
+
     /** Track ids that already exist in the download record store (FR-5.5 主判定). */
     val downloadedTrackIds: Set<String>
         get() = states.value.filterValues { it is DownloadState.Downloaded }.keys

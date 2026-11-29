@@ -1,5 +1,6 @@
 package org.feeluown.mobile
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -10,7 +11,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 enum class BatchDownloadMode {
     /** FR-8: no playlist sub-folder, songs go straight into the configured download root. */
@@ -22,6 +29,9 @@ enum class BatchDownloadMode {
 
 enum class BatchDownloadItemStatus {
     Pending,
+
+    /** Song already handed to the download queue, waiting for its turn (enqueue-first). */
+    Queued,
     Downloading,
     Completed,
     Skipped,
@@ -63,34 +73,49 @@ data class BatchDownloadRunState(
     val summary: BatchDownloadSummary? = null,
     val note: String? = null,
     val cancelled: Boolean = false,
+    /** True while the runner backs off because the provider throttled us. */
+    val throttled: Boolean = false,
 ) {
     val totalCount: Int get() = items.size
     val finishedCount: Int get() = items.count { it.isTerminal }
+    val queuedCount: Int get() = items.count { it.status == BatchDownloadItemStatus.Queued }
     val failedItems: List<BatchDownloadItemState> get() = items.filter { it.status == BatchDownloadItemStatus.Failed }
     val hasWork: Boolean get() = items.isNotEmpty()
 }
 
-/** Repository capability required by the batch download runner (FR-9). */
+/**
+ * Download-queue capability required by the batch runner.
+ *
+ * The runner only *enqueues*: the queue resolves the playback URL itself when the song reaches the
+ * front, which keeps a whole playlist from firing hundreds of resolve requests at once.
+ */
 interface BatchDownloadQueuePort {
     val states: StateFlow<Map<String, DownloadState>>
 
-    suspend fun enqueue(track: MusicTrack, payload: PlaybackPayload, folder: String?): Unit
+    /** Puts the song into the download queue (no playback URL resolution yet). */
+    suspend fun enqueueQueued(track: MusicTrack, folder: String?)
 
     /** FR-7 同名目录冲突: true when the target sub-folder already holds files. */
     suspend fun downloadFolderExists(folder: String): Boolean = false
 }
 
 /**
- * Dispatches a batch download with bounded concurrency, exponential backoff retries (FR-9),
- * cancellation that stops dispatching new tasks and a final summary with per-track failure reasons.
+ * Enqueue-first playlist batch download.
+ *
+ * Every song is first put into the download queue and only then downloaded by the queue workers, so
+ * payload resolution is paced by the queue instead of being fired for the whole playlist upfront.
+ * On top of that a light pacing gate and a provider-throttle circuit breaker keep the app out of the
+ * `code=405 操作频繁` window that used to fail most of a large playlist.
  */
 class BatchDownloadRunner(
     private val port: BatchDownloadQueuePort,
     private val scope: CoroutineScope,
-    private val resolvePayload: suspend (MusicTrack) -> PlaybackPayload,
-    private val concurrency: () -> Int = { 2 },
+    private val concurrency: () -> Int = { 1 },
     private val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
     private val retryBaseDelayMillis: Long = DEFAULT_RETRY_BASE_DELAY_MS,
+    /** Minimum spacing between two queue insertions, so the queue never starts them all at once. */
+    private val enqueueIntervalMillis: Long = DEFAULT_ENQUEUE_INTERVAL_MS,
+    private val maxThrottleWaits: Int = DEFAULT_MAX_THROTTLE_WAITS,
 ) {
     private val mutableState = MutableStateFlow(BatchDownloadRunState())
     val state: StateFlow<BatchDownloadRunState> = mutableState.asStateFlow()
@@ -99,6 +124,13 @@ class BatchDownloadRunner(
     private var cancelled = false
     private var lastTracks: List<MusicTrack> = emptyList()
     private var lastFolder: String? = null
+
+    private val enqueueGate = Mutex()
+    private val clock: TimeSource = TimeSource.Monotonic
+    private var lastEnqueueAt: TimeMark? = null
+    private var cooldownStartedAt: TimeMark? = null
+    private var cooldownDuration: Duration = Duration.ZERO
+    private var throttleStreak = 0
 
     fun start(
         tracks: List<MusicTrack>,
@@ -111,6 +143,10 @@ class BatchDownloadRunner(
         if (mutableState.value.running) return
         if (tracks.isEmpty()) return
         cancelled = false
+        throttleStreak = 0
+        cooldownStartedAt = null
+        cooldownDuration = Duration.ZERO
+        lastEnqueueAt = null
         lastTracks = tracks
         lastFolder = folderLabel
         val items = tracks.map { track ->
@@ -129,19 +165,25 @@ class BatchDownloadRunner(
             note = note,
         )
         job = scope.launch {
-            runCatching { dispatch(tracks, folderLabel) }
-                .onFailure { failure ->
-                    mutableState.value = mutableState.value.copy(
-                        running = false,
-                        items = mutableState.value.items.map { item ->
-                            if (item.isTerminal) item else item.copy(
-                                status = BatchDownloadItemStatus.Failed,
-                                failureReason = failure.message ?: failure::class.simpleName ?: "批量下载中断",
-                            )
-                        },
-                    )
-                    publishSummary()
-                }
+            try {
+                dispatch(tracks, folderLabel)
+            } catch (cancellation: CancellationException) {
+                // User cancellation is a normal outcome, never a per-song failure.
+                markRemainingCancelled()
+                publishSummary(note = CANCELLED_NOTE)
+                throw cancellation
+            } catch (failure: Throwable) {
+                mutableState.value = mutableState.value.copy(
+                    running = false,
+                    items = mutableState.value.items.map { item ->
+                        if (item.isTerminal) item else item.copy(
+                            status = BatchDownloadItemStatus.Failed,
+                            failureReason = failure.message ?: failure::class.simpleName ?: "批量下载中断",
+                        )
+                    },
+                )
+                publishSummary()
+            }
         }
     }
 
@@ -151,11 +193,8 @@ class BatchDownloadRunner(
         cancelled = true
         job?.cancel()
         job = null
-        val items = mutableState.value.items.map { item ->
-            if (item.isTerminal) item else item.copy(status = BatchDownloadItemStatus.Cancelled)
-        }
-        mutableState.value = mutableState.value.copy(running = false, cancelled = true, items = items)
-        publishSummary(note = "批量下载已取消：未开始的歌曲已标记为已取消")
+        markRemainingCancelled()
+        publishSummary(note = CANCELLED_NOTE)
     }
 
     /** Re-dispatches only the failed songs (FR-9 部分成功重试). */
@@ -183,7 +222,7 @@ class BatchDownloadRunner(
         val queue = Channel<Int>(Channel.UNLIMITED)
         tracks.indices.forEach { queue.trySend(it) }
         queue.close()
-        val workers = concurrency().coerceIn(1, 5).coerceAtMost(tracks.size.coerceAtLeast(1))
+        val workers = concurrency().coerceIn(1, 3).coerceAtMost(tracks.size.coerceAtLeast(1))
         repeat(workers) {
             launch {
                 for (index in queue) {
@@ -193,33 +232,31 @@ class BatchDownloadRunner(
                     }
                     val item = mutableState.value.items.getOrNull(index) ?: continue
                     if (item.status != BatchDownloadItemStatus.Pending) continue
-                    downloadOne(index, tracks[index], folderLabel)
+                    processOne(index, tracks[index], folderLabel)
                 }
             }
         }
     }
 
-    private suspend fun downloadOne(index: Int, track: MusicTrack, folderLabel: String?) {
-        updateItem(index) { it.copy(status = BatchDownloadItemStatus.Downloading) }
+    private suspend fun processOne(index: Int, track: MusicTrack, folderLabel: String?) {
         var lastReason: String? = null
         var attempt = 0
-        while (attempt < maxAttempts && !cancelled) {
-            attempt += 1
-            if (attempt > 1) {
-                delay(retryBaseDelayMillis * (1L shl (attempt - 2)))
+        var throttleWaits = 0
+        while (!cancelled && attempt < maxAttempts && throttleWaits <= maxThrottleWaits) {
+            val enqueued = runCatching {
+                awaitEnqueueSlot()
+                port.enqueueQueued(track, folderLabel)
             }
-            val payload = runCatching { resolvePayload(track) }
-            if (payload.isFailure) {
-                lastReason = payload.exceptionOrNull()?.message ?: "解析播放地址失败"
-                updateItem(index) { it.copy(attempts = attempt, failureReason = lastReason) }
-                continue
-            }
-            val enqueued = runCatching { port.enqueue(track, payload.getOrThrow(), folderLabel) }
             if (enqueued.isFailure) {
-                lastReason = enqueued.exceptionOrNull()?.message ?: "派发下载任务失败"
+                val reason = enqueued.exceptionOrNull()
+                if (reason is CancellationException) throw reason
+                attempt += 1
+                lastReason = reason?.message ?: "加入下载队列失败"
                 updateItem(index) { it.copy(attempts = attempt, failureReason = lastReason) }
+                if (attempt < maxAttempts) delay(backoffMillis(attempt))
                 continue
             }
+            updateItem(index) { it.copy(status = BatchDownloadItemStatus.Queued, attempts = attempt) }
             when (val terminal = awaitTerminal(track.id)) {
                 is DownloadState.Downloaded -> {
                     updateItem(index) {
@@ -232,10 +269,27 @@ class BatchDownloadRunner(
                     return
                 }
 
-                is DownloadState.Failed -> lastReason = terminal.message
+                is DownloadState.Failed -> {
+                    val message = terminal.message.ifBlank { "下载失败" }
+                    if (isThrottleMessage(message) && throttleWaits < maxThrottleWaits) {
+                        throttleWaits += 1
+                        val wait = registerThrottle()
+                        lastReason = "上游限流：$message（已暂停 ${wait.inWholeSeconds} 秒后重新入队）"
+                        updateItem(index) {
+                            it.copy(status = BatchDownloadItemStatus.Pending, failureReason = lastReason)
+                        }
+                        continue
+                    }
+                    lastReason = message
+                }
+
                 else -> lastReason = "下载超时或被中断"
             }
-            updateItem(index) { it.copy(attempts = attempt, failureReason = lastReason) }
+            attempt += 1
+            updateItem(index) {
+                it.copy(status = BatchDownloadItemStatus.Pending, attempts = attempt, failureReason = lastReason)
+            }
+            if (attempt < maxAttempts) delay(backoffMillis(attempt))
         }
         updateItem(index) {
             it.copy(
@@ -245,11 +299,61 @@ class BatchDownloadRunner(
         }
     }
 
+    /** Spaces queue insertions and waits out any active throttle cooldown. */
+    private suspend fun awaitEnqueueSlot() = enqueueGate.withLock {
+        awaitCooldown()
+        val sinceLast = lastEnqueueAt?.let { it.elapsedNow() }
+        if (sinceLast != null && sinceLast < enqueueIntervalMillis.milliseconds) {
+            delay((enqueueIntervalMillis.milliseconds - sinceLast).inWholeMilliseconds)
+        }
+        lastEnqueueAt = clock.markNow()
+    }
+
+    private suspend fun awaitCooldown() {
+        while (true) {
+            val start = cooldownStartedAt ?: return
+            val remaining = cooldownDuration - start.elapsedNow()
+            if (remaining <= Duration.ZERO) {
+                cooldownStartedAt = null
+                mutableState.value = mutableState.value.copy(throttled = false)
+                return
+            }
+            delay(remaining.inWholeMilliseconds.coerceAtLeast(1))
+        }
+    }
+
+    /** Registers an upstream throttle and returns how long the whole batch pauses for. */
+    private suspend fun registerThrottle(): Duration {
+        throttleStreak = (throttleStreak + 1).coerceAtMost(THROTTLE_BACKOFF_MILLIS.size)
+        val backoff = THROTTLE_BACKOFF_MILLIS[throttleStreak - 1].milliseconds
+        cooldownStartedAt = clock.markNow()
+        cooldownDuration = backoff
+        mutableState.value = mutableState.value.copy(
+            throttled = true,
+            note = "音乐平台提示请求过于频繁，已自动放缓下载节奏（等待 ${backoff.inWholeSeconds} 秒）",
+        )
+        return backoff
+    }
+
+    private fun backoffMillis(attempt: Int): Long =
+        retryBaseDelayMillis * (1L shl (attempt - 1).coerceIn(0, 4))
+
     private suspend fun awaitTerminal(trackId: String): DownloadState? = withTimeoutOrNull(TRACK_TIMEOUT_MS) {
         port.states.first { states ->
             val current = states[trackId]
             current is DownloadState.Downloaded || current is DownloadState.Failed
         }[trackId]
+    }
+
+    private fun markRemainingCancelled() {
+        mutableState.value = mutableState.value.copy(
+            running = false,
+            cancelled = true,
+            throttled = false,
+            items = mutableState.value.items.map { item ->
+                if (item.isTerminal) item else item.copy(status = BatchDownloadItemStatus.Cancelled)
+            },
+        )
     }
 
     private fun updateItem(index: Int, transform: (BatchDownloadItemState) -> BatchDownloadItemState) {
@@ -273,7 +377,7 @@ class BatchDownloadRunner(
             folderLabel = current.folderLabel,
             note = note ?: current.note,
         )
-        mutableState.value = current.copy(running = false, summary = summary)
+        mutableState.value = current.copy(running = false, throttled = false, summary = summary)
     }
 
     private fun finishRun() {
@@ -295,6 +399,33 @@ class BatchDownloadRunner(
     private companion object {
         const val DEFAULT_MAX_ATTEMPTS = 3
         const val DEFAULT_RETRY_BASE_DELAY_MS = 900L
+
+        /** ~1.2s between queue insertions keeps providers out of their burst-throttle window. */
+        const val DEFAULT_ENQUEUE_INTERVAL_MS = 1200L
+        const val DEFAULT_MAX_THROTTLE_WAITS = 5
+
+        const val CANCELLED_NOTE = "批量下载已取消：已完成的下载保留，未开始的歌曲标记为已取消"
+
+        /** Growing cooldown applied to the whole batch once the provider throttles us. */
+        val THROTTLE_BACKOFF_MILLIS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
+
         const val TRACK_TIMEOUT_MS = 10 * 60 * 1000L
+
+        val THROTTLE_HINTS = listOf(
+            "操作频繁",
+            "请求过于频繁",
+            "频繁",
+            "code=405",
+            "code=-460",
+            "too many requests",
+            "rate limit",
+            "429",
+            "throttl",
+        )
+
+        fun isThrottleMessage(message: String): Boolean {
+            val normalized = message.lowercase()
+            return THROTTLE_HINTS.any { normalized.contains(it.lowercase()) }
+        }
     }
 }

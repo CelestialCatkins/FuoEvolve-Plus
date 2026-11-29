@@ -140,6 +140,9 @@ class AndroidDownloadRepository(
         return legacyDirectory(relative).exists()
     }
 
+    override suspend fun downloadQueued(track: MusicTrack, folder: String?) =
+        enqueue(track, payload = null, folder = folder)
+
     private suspend fun enqueue(track: MusicTrack, payload: PlaybackPayload?, folder: String? = null) {
         taskMutex.withLock {
             val existing = taskRecords[track.id]

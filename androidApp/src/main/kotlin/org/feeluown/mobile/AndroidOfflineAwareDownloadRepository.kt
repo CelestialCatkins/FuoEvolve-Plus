@@ -43,6 +43,9 @@ internal class AndroidOfflineAwareDownloadRepository(
         folder: String?,
     ) = delegate.downloadIntoFolder(track, payload, folder)
 
+    override suspend fun downloadQueued(track: MusicTrack, folder: String?) =
+        delegate.downloadQueued(track, folder)
+
     override val downloadedTrackIds: Set<String>
         get() = delegate.downloadedTrackIds
 
